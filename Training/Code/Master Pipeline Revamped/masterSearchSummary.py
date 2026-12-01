@@ -15,6 +15,7 @@ import masterProcess as process
 
 # region PATHS
 from paths import RESULTSDIRECTORY
+from constants import EXPERIMENT_NUMBER, STAGE_FOLDS
 # endregion
 
 # region FUNCTIONS
@@ -27,12 +28,14 @@ def load_history(path):
         history = {**history, "loss": history["crossentropy"], "val_loss": history["val_crossentropy"]}
     return history
 
-def summarise_stage(stage, experiment_number=0):
+def summarise_stage(stage, experiment_number=EXPERIMENT_NUMBER, n_folds=None):
     '''
     ARGUMENTS:
     ----------
         > stage: "COARSE" or "FINE"
         > experiment_number: the experiment folder the search ran in
+        > n_folds: the folds every config of this stage trains. Configs with fewer finished folds are left out of the ranking,
+          so a config scored on only its first (easier) folds can never win. None ranks every config with at least one fold.
 
     RETURNS:
     --------
@@ -68,6 +71,9 @@ def summarise_stage(stage, experiment_number=0):
         if len(fold_losses) == 0:
             print(f"WARNING: no finished folds in {folder.name}, skipping.")
             continue
+        if n_folds is not None and len(fold_losses) < n_folds:
+            print(f"WARNING: {folder.name} has {len(fold_losses)}/{n_folds} folds finished, left out of the ranking.")
+            continue
 
         rows.append({
             "survey": parameters["model"],
@@ -76,16 +82,18 @@ def summarise_stage(stage, experiment_number=0):
             "wd": parameters["wd"],
             "n_folds": len(fold_losses),
             "val_loss_mean": np.mean(fold_losses),
-            "val_loss_std": np.std(fold_losses),
+            "val_loss_std": np.std(fold_losses, ddof=1) if len(fold_losses) > 1 else np.nan, # | Sample std over folds, as in resultsSummary.py
             "val_accuracy_mean": np.mean(fold_accuracies),
             "folder": folder.name,
         })
 
+    if len(rows) == 0:
+        raise FileNotFoundError(f"No finished configs in {training_dir} to rank.")
     summary = pd.DataFrame(rows).sort_values(["survey", "val_loss_mean"]).reset_index(drop=True)
     summary["rank"] = summary.groupby("survey").cumcount() + 1
     return summary
 
-def save_summary(summary, stage, experiment_number=0):
+def save_summary(summary, stage, experiment_number=EXPERIMENT_NUMBER):
     '''
     Saves the full ranking to Search_<stage>/search_summary_<stage>.csv and prints the top 3 per survey.
     '''
@@ -121,9 +129,10 @@ def warn_edges(summary):
 
 # region MAIN
 # > masterManager.py calls this automatically between stages. Run it by hand to inspect a stage: python masterSearchSummary.py COARSE
+# > (reads Experiment_<EXPERIMENT_NUMBER> from constants.py)
 if __name__ == "__main__":
     stage = sys.argv[1].upper() if len(sys.argv) > 1 else "COARSE"
-    summary = summarise_stage(stage)
-    save_summary(summary, stage)
+    summary = summarise_stage(stage, EXPERIMENT_NUMBER, n_folds=STAGE_FOLDS.get(stage))
+    save_summary(summary, stage, EXPERIMENT_NUMBER)
     print_next_stage(summary, stage)
 # endregion

@@ -22,7 +22,8 @@
     #   single-channel models with duo/trio models given the survey repeated, then duo and trio models each on their own with
     #   the survey repeated, with zeros and with white noise side by side.
 # > Where plots belong together, every separate PNG is also combined into one figure (files ending in _combined.png).
-# > Every result is saved as a CSV, every table also as a LaTeX (booktabs) file, and every chart as a PNG, under
+# > Every result is saved as a CSV, every table also as a LaTeX (booktabs) file, and every chart as a PNG and an SVG (in matching
+#   folders under Summary/figures/PNG and Summary/figures/SVG), under
 #   Results/Experiment_<n>/Summary/. Include the tables with \input{...}; they need \usepackage{booktabs}.
 # > Hyperparameters are only ever selected on validation loss. Test metrics are reported, never used for selection.
 # > The COARSE search trains only the first folds of the same 5-fold split, so search stages are compared on those shared folds;
@@ -33,6 +34,7 @@
 # region IMPORTS
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 import numpy as np
@@ -47,19 +49,23 @@ from sklearn.metrics import (
     accuracy_score, balanced_accuracy_score, precision_recall_fscore_support, matthews_corrcoef,
     roc_auc_score, roc_curve, confusion_matrix, cohen_kappa_score, log_loss,
 )
+from paths import RESULTSDIRECTORY, SOURCEDATADIRECTORY
 # endregion
 
 # region PATHS
 # > Results are found relative to this script (Training/Code/Master Pipeline Revamped -> Training/Results), so the same file
 # > works on the Desktop and on the cluster without editing paths.py
-RESULTSDIRECTORY = Path(__file__).resolve().parents[2] / "Results"
-SOURCEDATADIRECTORY = RESULTSDIRECTORY / "SourceData"
+# RESULTSDIRECTORY = Path("C:/Users/abiga/Desktop/PASA_Paper_Code/Training/Results")
+# SOURCEDATADIRECTORY = RESULTSDIRECTORY / "SourceData"
 # endregion
 
 # region SETTINGS
-EXPERIMENT_NUMBER = 0
+sys.path.insert(0, str(Path(__file__).resolve().parent)) # | constants.py sits next to this script
+from constants import EXPERIMENT_NUMBER, STAGE_FOLDS # | Same experiment and fold counts as masterManager.py
 EXPERIMENT_DIRECTORY = Path(RESULTSDIRECTORY) / f"Experiment_{EXPERIMENT_NUMBER}"
 SUMMARY_DIRECTORY = EXPERIMENT_DIRECTORY / "Summary"
+PNG_DIRECTORY = SUMMARY_DIRECTORY / "figures" / "PNG" # | Every figure as a PNG; the SVGs mirror the same subfolders under SVG_DIRECTORY
+SVG_DIRECTORY = SUMMARY_DIRECTORY / "figures" / "SVG"
 
 STAGES = ["COARSE", "FINE", "FINAL"]
 STAGE_DIRECTORIES = {
@@ -81,6 +87,7 @@ ABLATION_PATTERN = re.compile(r"^([FLN])(REP|ZER|NSE)([23])(?:_CH([123]))?$")
 FILLS = ["REP", "ZER", "NSE"]
 FILL_NAMES = {"REP": "Repeated", "ZER": "Zeros", "NSE": "White noise"}
 
+SAVE_SVG = True # | Also save every figure as an SVG (vector, for the thesis), in the same subfolder under figures/SVG
 SAVE_INDIVIDUAL_PLOTS = True # | One learning-curve PNG per model and one confusion-matrix PNG per test (over a thousand files, slow); False skips only these
 GROUP_CHANNELS = {"single": 1, "duo": 2, "trio": 3}
 SURVEY_LETTERS = {"FIRST": "F", "LoTSS": "L", "NVSS": "N"}
@@ -141,8 +148,54 @@ def annotate_heatmap(ax, values, fmt="{:.3f}", cmap=SEQUENTIAL, norm=None):
 # endregion
 
 # region HELPERS
+# > The figures that carry the thesis/paper argument, in reading order, copied (numbered) into figures/PNG/Most Relevant and
+#   figures/SVG/Most Relevant at the end of a run. Paths are relative to figures/PNG; any not produced yet are skipped.
+MOST_RELEVANT = [
+    ("search/search_progression.png", "Hyperparameter search: best config per stage on shared folds"),
+    ("search/search_heatmaps_fine_combined.png", "FINE search grids (LR, L2, weight decay)"),
+    ("training/learning_curves_loss_combined.png", "Learning curves of every scratch model"),
+    ("metric_heatmaps/metrics_in_domain_combined.png", "In-domain test metrics of every model"),
+    ("testing/confusion_in_domain_combined.png", "In-domain confusion matrices"),
+    ("testing/generalisation_matrix_combined.png", "Cross-survey generalisation (train survey vs test survey)"),
+    ("testing/transfer_matrix_combined.png", "Transfer learning vs scratch on every test set"),
+    ("testing/transfer_gains.png", "Transfer gains with Holm-corrected McNemar significance"),
+    ("testing/leaderboard_combined.png", "Generalisation leaderboard per channel group"),
+    ("base_vs_target/duo/base_vs_target_duo_all_metrics_combined.png", "Duo transfer models on base vs transfer test sets"),
+    ("base_vs_target/trio/base_vs_target_trio_all_metrics_combined.png", "Trio transfer models on base vs transfer test sets"),
+    ("testing/channel_order_effect.png", "Effect of channel order"),
+    ("ablation/ablation_heatmap_combined.png", "Single-survey ablations of the duo and trio models"),
+    ("ablation/ablation_effects_combined.png", "Ablation fill and channel position effects"),
+    ("ablation/channel_reliance_combined.png", "How much each multi-channel model relies on each survey"),
+    ("ablation/single_survey_comparison.png", "Multi-channel models given one survey vs single-channel models"),
+]
+MOST_RELEVANT_FOLDER = "Most Relevant"
+
+def copy_most_relevant():
+    '''
+    Copies the MOST_RELEVANT figures, numbered in reading order, into a "Most Relevant" folder under figures/PNG and (with
+    SAVE_SVG) figures/SVG, with a README listing what each one shows. The folder is emptied first so it matches this run.
+    '''
+    roots = [(PNG_DIRECTORY, ".png")] + ([(SVG_DIRECTORY, ".svg")] if SAVE_SVG else [])
+    for root, suffix in roots:
+        target = root / MOST_RELEVANT_FOLDER
+        if target.exists():
+            shutil.rmtree(target)
+        target.mkdir(parents=True)
+        lines, number = [], 1
+        for relative, description in MOST_RELEVANT:
+            source = (root / relative).with_suffix(suffix)
+            if not source.exists():
+                continue
+            name = f"{number:02d}_{source.name}"
+            shutil.copy2(source, target / name)
+            lines.append(f"{name}: {description} (from {Path(relative).with_suffix(suffix).as_posix()})")
+            number += 1
+        (target / "README.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print(f"Copied {number - 1} of {len(MOST_RELEVANT)} most relevant figures into {target}")
+
 def output_dirs():
-    dirs = {name: SUMMARY_DIRECTORY / name for name in ["csv", "latex", "figures"]}
+    dirs = {name: SUMMARY_DIRECTORY / name for name in ["csv", "latex"]}
+    dirs["figures"] = PNG_DIRECTORY
     for sub in ["search", "training", "testing", "ablation", "survey_comparison", "metric_heatmaps", "test_set_metrics", "base_vs_target", "learning_curves", "confusion_matrices"]:
         dirs[sub] = dirs["figures"] / sub
     dirs["search_heatmaps"] = dirs["search"] / "heatmaps"
@@ -237,9 +290,16 @@ def plain_label(base_model, model):
     return model if base_model == "NONE" else f"{base_model}->{model}"
 
 def save_figure(fig, path, **kwargs):
+    '''
+    Saves the PNG at path (under figures/PNG) and, with SAVE_SVG, the SVG at the same place under figures/SVG.
+    '''
     fig.savefig(path, **kwargs)
+    if SAVE_SVG:
+        svg_path = (SVG_DIRECTORY / Path(path).relative_to(PNG_DIRECTORY)).with_suffix(".svg")
+        svg_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(svg_path, **{k: v for k, v in kwargs.items() if k != "dpi"})
     plt.close(fig)
-    print(f"Saved figure {path}")
+    print(f"Saved figure {path}" + (" (+ .svg)" if SAVE_SVG else ""))
 
 def save_csv(df, dirs, name):
     path = dirs["csv"] / f"{name}.csv"
@@ -373,12 +433,26 @@ def load_training_runs(stage):
             })
     return pd.DataFrame(rows), histories
 
+def check_one_config_per_model(rows, where):
+    '''
+    FINAL trains one config per survey, so every (base model, model) pair must have exactly one (lr, reg, wd). A second one
+    (e.g. a stale folder left after changing BEST_PARAMETERS) would be averaged into the leaderboards and picked at random for
+    the transfer comparisons, so stop with the folders to remove instead of guessing which config is meant.
+    '''
+    configs = {}
+    for row in rows:
+        configs.setdefault((row["base_model"], row["model"]), set()).add((row["lr"], row["reg"], row["wd"]))
+    clashes = {key: sorted(values) for key, values in configs.items() if len(values) > 1}
+    if clashes:
+        lines = "\n".join(f"  {plain_label(*key)}: (lr, reg, wd) = {values}" for key, values in sorted(clashes.items()))
+        raise ValueError(f"More than one FINAL config per model in {where}. Move the stale folders out and rerun:\n{lines}")
+
 def aggregate_configs(folds):
     '''
     One row per config: fold means and standard deviations, ranked per (stage, base, model) by mean validation loss.
     Also adds:
-        > complete: whether every fold of the config's stage has finished. Only complete configs are ranked, so a config
-          still running (fewer folds) is never compared with finished ones.
+        > complete: whether every fold of the config's stage has finished (STAGE_FOLDS in constants.py). Only complete configs
+          are ranked, so a config still running (fewer folds) is never compared with finished ones.
         > val_loss_shared_mean / _std: validation loss over the folds every stage trains (the COARSE stage trains only the
           first folds of the same split, and the later folds are harder), so configs from different stages compare like for like.
     '''
@@ -389,7 +463,7 @@ def aggregate_configs(folds):
     grouped = folds.groupby(keys)
     configs = grouped[metrics].mean().add_suffix("_mean").join(grouped[metrics].std().add_suffix("_std")).reset_index()
     configs["n_folds"] = grouped.size().values
-    configs["complete"] = configs["n_folds"] == configs.groupby("stage")["n_folds"].transform("max")
+    configs["complete"] = configs["n_folds"] >= configs["stage"].map(STAGE_FOLDS)
 
     shared_folds = int(folds[folds["stage"] == "COARSE"]["fold"].max()) if (folds["stage"] == "COARSE").any() else int(folds["fold"].max())
     shared = folds[folds["fold"] <= shared_folds].groupby(["stage", "folder"])["val_loss"].agg(["mean", "std"])
@@ -436,6 +510,7 @@ def load_test_runs():
             "y_true": y_true, "fold_probs": fold_probs, "ensemble": ensemble,
             "names": np.load(names_path, allow_pickle=True) if names_path.exists() else None,
         })
+    check_one_config_per_model(runs, testing_dir)
     return runs
 # endregion
 
@@ -640,6 +715,10 @@ def search_progression(configs, dirs):
         "tab:search_progression", column_format="l" + "c" * (len(latex.columns) - 1), resize=True)
 
     # > Search space table
+    def fine_space_label(df, column):
+        per_input = int(df.groupby("model")[column].nunique().max())
+        return "coarse optimum (not searched)" if per_input == 1 else f"{per_input} values per input, $\\pm$ half a decade"
+
     space = []
     for stage in ["COARSE", "FINE"]:
         df = scratch[scratch["stage"] == stage]
@@ -647,13 +726,13 @@ def search_progression(configs, dirs):
             continue
         space.append({
             "Stage": stage.title(), "Inputs": str(df["model"].nunique()),
-            "Learning rates": ", ".join(sci(v) for v in sorted(df["lr"].unique())) if stage == "COARSE" else f"{df['lr'].nunique()} values, $\\pm$ half a decade",
-            "L2 coefficients": ", ".join(sci(v) for v in sorted(df["reg"].unique())) if stage == "COARSE" else f"{df['reg'].nunique()} values, $\\pm$ half a decade",
-            "Weight decays": ", ".join(sci(v) for v in sorted(df["wd"].unique())) if stage == "COARSE" else f"{df['wd'].nunique()} values, $\\pm$ half a decade",
+            "Learning rates": ", ".join(sci(v) for v in sorted(df["lr"].unique())) if stage == "COARSE" else fine_space_label(df, "lr"),
+            "L2 coefficients": ", ".join(sci(v) for v in sorted(df["reg"].unique())) if stage == "COARSE" else fine_space_label(df, "reg"),
+            "Weight decays": ", ".join(sci(v) for v in sorted(df["wd"].unique())) if stage == "COARSE" else fine_space_label(df, "wd"),
             "Configs": str(len(df)), "Folds": str(int(df["n_folds"].max())),
         })
     if space:
-        write_latex_table(dirs, "search_space", pd.DataFrame(space), "Hyperparameter search space per stage. Fine-search values are centred on each input's coarse optimum.", "tab:search_space", column_format="llp{3cm}p{3cm}p{2.5cm}cc")
+        write_latex_table(dirs, "search_space", pd.DataFrame(space), "Hyperparameter search space per stage. Fine-search values are centred on each input's coarse optimum, half a decade either side; hyperparameters the fine search does not vary keep their coarse value.", "tab:search_space", column_format="llp{3cm}p{3cm}p{2.5cm}cc")
 
     plot_search_progression(best, dirs)
     plot_search_spread(scratch, dirs)
@@ -2333,8 +2412,11 @@ def base_target_frame(ensemble, group):
     base = standard[standard["dataset"] == standard["base_model"]].assign(tested_on="base")
     target = standard[standard["dataset"] == standard["model"]].assign(tested_on="target")
     rows = pd.concat([base, target], ignore_index=True)
+    if rows.empty: # | No transfer runs for this group yet
+        return rows, []
     keys = ordered_models(rows)
-    rows["order"] = rows.apply(lambda r: keys.index((r["base_model"], r["model"])), axis=1)
+    order = {key: i for i, key in enumerate(keys)}
+    rows["order"] = [order[key] for key in zip(rows["base_model"], rows["model"])]
     return rows.sort_values(["order", "tested_on"]).drop(columns="order").reset_index(drop=True), keys
 
 def draw_base_target(ax, rows, keys, metric, tick_labels=True):
@@ -2787,6 +2869,8 @@ def main():
     if all_folds:
         folds = pd.concat(all_folds, ignore_index=True)
         save_csv(folds, dirs, "training_all_folds")
+        final = folds[folds["stage"] == "FINAL"]
+        check_one_config_per_model(final.drop_duplicates("folder").to_dict("records"), STAGE_DIRECTORIES["FINAL"] / "Training")
         configs = aggregate_configs(folds)
         search_progression(configs, dirs)
         training_summary(configs, all_histories, dirs)
@@ -2797,6 +2881,7 @@ def main():
     print(f"FINAL: {len(runs)} test folders found.")
     testing_summary(runs, dirs)
 
+    copy_most_relevant()
     write_latex_index(dirs)
     print(f"\nDone. Tables: {dirs['latex']} | CSVs: {dirs['csv']} | Figures: {dirs['figures']}")
 

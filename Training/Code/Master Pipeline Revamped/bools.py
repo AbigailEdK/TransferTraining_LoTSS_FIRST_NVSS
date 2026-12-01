@@ -1,3 +1,3 @@
-TRAINING = False
-TESTING = True
+TRAINING = True
+TESTING = False
 TRANSFER_LEARNING = False

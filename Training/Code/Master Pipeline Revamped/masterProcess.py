@@ -58,6 +58,24 @@ def getFoldModels(models_root):
 
     return models
 
+def _safe_load_model(model_path):
+    '''
+    ARGUMENTS:
+    ----------
+        > model_path: path to a saved fold model (.keras)
+    RETURNS:
+    --------
+        > model: the loaded Keras model, ready for predict
+    DESCRIPTION:
+    ------------
+        Loads a saved fold model for testing. compile=False skips restoring the optimizer and the training metrics, which
+        predict does not need (so models saved with AdamW or the cross-entropy metric load the same way). The augmentation
+        layers are part of the model but do nothing at inference. Raises a clear error if the file is missing.
+    '''
+    if not Path(model_path).is_file():
+        raise FileNotFoundError(f"No saved model at {model_path}")
+    return tf.keras.models.load_model(model_path, compile=False)
+
 def get_dataset(kind, cf):
     '''
     ARGUMENTS:
@@ -89,8 +107,13 @@ def get_dataset(kind, cf):
 
     DATA_SOURCES = find_data(cf.EXPERIMENT_NUMBER)
 
-    # > float32 halves the memory of the arrays (and of the tensors copied to the GPU); Keras trains in float32 anyway
-    X = np.load(f"{DATA_SOURCES}/X_{kind}.npy")[:, :, :, channels].astype(np.float32)
+    # > Memory-map the file and copy only the needed channels, straight into float32. Loading the whole file first held all
+    #   5 channels (float64) in RAM next to the selection. float32 halves the memory, and Keras trains in float32 anyway.
+    X_file = np.load(f"{DATA_SOURCES}/X_{kind}.npy", mmap_mode="r")
+    X = np.empty(X_file.shape[:-1] + (len(channels),), dtype=np.float32)
+    for i, channel in enumerate(channels):
+        X[..., i] = X_file[..., channel]
+    del X_file
 
     y = np.load(f"{DATA_SOURCES}/y_{kind}.npy")
 
@@ -101,6 +124,40 @@ def get_dataset(kind, cf):
         y,
         names
     ]
+
+def to_tf_dataset(X, y=None, batch_size=16, shuffle=False, seed=None):
+    '''
+    ARGUMENTS:
+    ----------
+        > X: the images (NumPy array)
+        > y: the one-hot labels, or None for prediction
+        > batch_size: images per batch
+        > shuffle: reshuffle the order every epoch (training data only), as model.fit does with NumPy arrays
+        > seed: shuffle seed
+    RETURNS:
+    --------
+        > a tf.data.Dataset of batches
+    DESCRIPTION:
+    ------------
+        Keeps the data in host RAM and sends the GPU one batch at a time. Passing NumPy arrays straight to model.fit or
+        model.predict copies the whole array onto the GPU first, which fails with "Dst tensor is not initialized" when
+        the GPU is short of memory. Only the indices are shuffled, so shuffling needs no extra copy of the images.
+    '''
+    with tf.device("/CPU:0"):
+        X_tensor = tf.convert_to_tensor(X)
+        y_tensor = None if y is None else tf.convert_to_tensor(y)
+
+    dataset = tf.data.Dataset.range(len(X))
+    if shuffle:
+        dataset = dataset.shuffle(len(X), seed=seed, reshuffle_each_iteration=True)
+    dataset = dataset.batch(batch_size)
+
+    if y_tensor is None:
+        dataset = dataset.map(lambda idx: tf.gather(X_tensor, idx))
+    else:
+        dataset = dataset.map(lambda idx: (tf.gather(X_tensor, idx), tf.gather(y_tensor, idx)))
+
+    return dataset.prefetch(tf.data.AUTOTUNE)
 
 def get_channels(surveys):
     '''
@@ -333,10 +390,9 @@ def clearTransferLearningFolders(folders):
         if 'NONE' in folder.name:
             filtered_folders.append(folder)
         else:
-            print(
-                f"Removing folder '{folder.name}'."
-            )
-            shutil.rmtree(folder)
+            # > Transfer-trained folders are not bases. They are skipped, never deleted: deleting them here used to wipe
+            #   every finished transfer run whenever runModel was called without only_folder.
+            print(f"Skipping '{folder.name}': not a scratch (baseNONE) model, so not a transfer base.")
 
     return filtered_folders
 

@@ -173,7 +173,8 @@ def load_model_from_base(cf, input_shape, num_classes, fold):
 
   # 2. Load the source pre-trained model to extract weights
   # We load this in a temporary variable so we can safely delete it after extraction
-  pretrained_model = models.load_model(base_model_dir)
+  # > compile=False: only the weights are needed, so the optimizer (AdamW) and metrics are not restored (same loader as testing)
+  pretrained_model = process._safe_load_model(base_model_dir)
 
   # 3. Instantiate a completely fresh, separate model from your source code
   # (Replace 'build_untrained_model' with whatever function builds your model architecture)

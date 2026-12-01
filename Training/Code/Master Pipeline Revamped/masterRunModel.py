@@ -43,7 +43,7 @@ from paths import HOME_DIR, PROJECT_ROOT, RESULTSDIRECTORY
 # endregion
 
 # region CONSTANTS
-from constants import BATCH_SIZE, SIZE_PER_TYPE, MONITOR, EARLY_STOPPING_PATIENCE, REDUCE_LR_PATIENCE, REDUCE_LR_FACTOR, MIN_LEARNING_RATE
+from constants import BATCH_SIZE, SIZE_PER_TYPE, MONITOR, EARLY_STOPPING_PATIENCE, SEARCH_EARLY_STOPPING_PATIENCE, REDUCE_LR_PATIENCE, REDUCE_LR_FACTOR, MIN_LEARNING_RATE
 # endregion
 
 # region BOOLS
@@ -51,7 +51,7 @@ from bools import TESTING, TRANSFER_LEARNING
 # endregion
 
 # region FUNCTIONS
-def training_callbacks():
+def training_callbacks(patience=EARLY_STOPPING_PATIENCE):
     '''
     Early stopping and a learning-rate schedule, both on the validation cross-entropy without the L2 penalty (MONITOR). The
     learning rate is halved after REDUCE_LR_PATIENCE epochs without improvement, and training stops after EARLY_STOPPING_PATIENCE,
@@ -59,7 +59,7 @@ def training_callbacks():
     '''
     return [
         ReduceLROnPlateau(monitor=MONITOR, factor=REDUCE_LR_FACTOR, patience=REDUCE_LR_PATIENCE, min_delta=0.001, min_lr=MIN_LEARNING_RATE, verbose=1),
-        EarlyStopping(monitor=MONITOR, patience=EARLY_STOPPING_PATIENCE, min_delta=0.001, restore_best_weights=True, verbose=1),
+        EarlyStopping(monitor=MONITOR, patience=patience, min_delta=0.001, restore_best_weights=True, verbose=1),
     ]
 
 def experiment(**kwargs):
@@ -97,7 +97,7 @@ def experiment(**kwargs):
     folds = process.get_folds(X_train_val, y_train_val, names_train_val, cf.VAL_SPLIT, cf.SEED)
 
     for i, (train_idx, val_idx) in enumerate(folds):
-        print_train_val_distribution(X_train_val[train_idx], y_train_val[train_idx], X_train_val[val_idx], y_train_val[val_idx], name=f"Fold {i+1}")
+        print_train_val_distribution(train_idx, y_train_val[train_idx], val_idx, y_train_val[val_idx], name=f"Fold {i+1}") # | Only the counts are printed, so pass indices instead of copying the images
 
     cf.LOOKUP = {
         "FRI": [1, 0, 0],
@@ -182,13 +182,17 @@ def run_experiment(X_train_val, y_train_val, X_test, names_train_val, folds, cf)
         #             callbacks=[epoch_checkpoint]
         #         ).history
 
+        # > Keep the arrays in host RAM and send the GPU one batch at a time. Passing NumPy arrays to fit copies the whole
+        #   fold onto the GPU, which fails with "Dst tensor is not initialized" once GPU memory is short.
+        train_data = process.to_tf_dataset(X_train, encoded_y_train, BATCH_SIZE, shuffle=True, seed=cf.SEED)
+        val_data = process.to_tf_dataset(X_val, encoded_y_val, BATCH_SIZE)
+
         training_start = perf_counter()
         loss = model.fit(
-            X_train, encoded_y_train,
-            validation_data=(X_val, encoded_y_val),
+            train_data,
+            validation_data=val_data,
             epochs=cf.EPOCH_CEILING,          # Now a ceiling, not a target (40 epochs)
-            batch_size=BATCH_SIZE,
-            callbacks=training_callbacks()
+            callbacks=training_callbacks(getattr(cf, "PATIENCE", EARLY_STOPPING_PATIENCE)) # | Shorter patience in the search stages
         ).history
         training_time_seconds = perf_counter() - training_start
 
@@ -200,8 +204,7 @@ def run_experiment(X_train_val, y_train_val, X_test, names_train_val, folds, cf)
         losses.append(loss)
 
         print(f"\n\nFinished Training Fold {kfold+1}, freeing up data splits...\n")
-        del X_train
-        del X_val
+        del X_train, X_val, train_data, val_data
 
         print(f"\n\nSaving training history and fold tracking metadata...\n")
         np.save(f"{cf.SAVE_DIR}/loss_fold_{kfold+1}", loss)
@@ -328,12 +331,15 @@ def run_transfer_learning(X_train_val, y_train_val, X_test, names_train_val, fol
 
         print("Training model output layer...")
 
+        # > One batch at a time on the GPU (see run_experiment)
+        train_data = process.to_tf_dataset(X_train, encoded_y_train, BATCH_SIZE, shuffle=True, seed=cf.SEED)
+        val_data = process.to_tf_dataset(X_val, encoded_y_val, BATCH_SIZE)
+
         training_start = perf_counter()
         head_loss = model.fit(
-                    X_train, encoded_y_train,
-                    validation_data=(X_val, encoded_y_val),
+                    train_data,
+                    validation_data=val_data,
                     epochs=5,
-                    batch_size=BATCH_SIZE,
                 ).history
         
         # Unfreeze all layers and retrain 
@@ -349,10 +355,9 @@ def run_transfer_learning(X_train_val, y_train_val, X_test, names_train_val, fol
         print("Training entire model from base...")
 
         loss = model.fit(
-            X_train, encoded_y_train,
-            validation_data=(X_val, encoded_y_val),
+            train_data,
+            validation_data=val_data,
             epochs=cf.EPOCH_CEILING - 5,      # cf.EPOCH_CEILING is now a ceiling
-            batch_size=BATCH_SIZE,
             callbacks=training_callbacks()
         ).history
 
@@ -387,7 +392,7 @@ def run_transfer_learning(X_train_val, y_train_val, X_test, names_train_val, fol
         print(f"\n\nFinished Saving Model for Fold {kfold+1}, now freeing up VRAM resources...\n")
 
         # 4. Rigorous VRAM context destruction to prevent Fold-to-Fold memory leakage
-        del model
+        del model, X_train, X_val, train_data, val_data
         
         K.clear_session()
         ops.reset_default_graph()
@@ -456,7 +461,7 @@ def run_test(**kwargs):
 
         # Make predictions with this fold model
         with tensorflow.device('/cpu:0'): 
-            y_pred_fold = model.predict(X_test, batch_size=BATCH_SIZE)
+            y_pred_fold = model.predict(process.to_tf_dataset(X_test, batch_size=BATCH_SIZE))
         
         fold_predictions.append(y_pred_fold)
         
@@ -591,6 +596,7 @@ def runModel(experiments, experiment_number, stage="FINAL", max_folds=None, run_
                     TRANSFER_LEARNING = False,
                     WEIGHT_DECAY = wd,
                     MAX_FOLDS = max_folds,
+                    PATIENCE = EARLY_STOPPING_PATIENCE if stage == "FINAL" else SEARCH_EARLY_STOPPING_PATIENCE,
                 )
 
                 K.clear_session()

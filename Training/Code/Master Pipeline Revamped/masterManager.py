@@ -23,7 +23,7 @@ from masterSearchSummary import summarise_stage, save_summary
 # endregion
 
 # region PATHS
-from paths import RESULTSDIRECTORY, SOURCEDATADIRECTORY
+from paths import RESULTSDIRECTORY, SOURCEDATADIRECTORY, REVIEW_FILE
 # endregion
 
 # region BOOLS
@@ -33,36 +33,40 @@ from bools import TRAINING
 # region SEARCH SETTINGS
 # > One run goes through all three stages in order. Each stage picks its configs from the previous stage's validation
 # > results (mean over folds of the lowest validation loss), so the test set is only used in the FINAL stage.
-# |  COARSE: decade grid on 5 representative surveys, 2 folds, no transfer learning, no testing.
-# |  FINE:   +-half a decade around each survey's COARSE best, all 15 surveys, 5 folds, no transfer learning, no testing.
-# |  FINAL:  the FINE best per survey, all 15 surveys, 5 folds, then transfer learning and testing.
+# |  COARSE: lr x reg grid (weight decay fixed) on the 7 representative inputs, 2 folds, no transfer learning, no testing.
+# |  FINE:   lr only, +-half a decade around each representative input's COARSE best (its reg kept), 5 folds.
+# |  FINAL:  the FINE best of each input's representative, all 15 inputs, 5 folds, then transfer learning and testing.
+# > Why this grid (from Experiment 1 on the uncleaned data): the learning rate changed the best validation loss by 0.3-0.8,
+#   while reg and weight decay changed it by only 0.005-0.02, below the fold-to-fold std (0.03-0.08). lr = 1e-2 never
+#   trained and lr = 1e-5 never won, and channel orders of the same surveys (e.g. FN and NF) found the same optimum.
 STAGES = ["COARSE", "FINE", "FINAL"] # | Remove stages from the front to start later (their results must already exist)
 EPOCH_CEILING = 100
-EXPERIMENT_NUMBER = 0
+from constants import EXPERIMENT_NUMBER, STAGE_FOLDS # | Set the experiment number and fold counts in constants.py
 
 ALL_SURVEYS = ["FIRST", "NVSS", "LoTSS", "FL", "LF", "FN", "NF", "LN", "NL", "FLN", "FNL", "NLF", "NFL", "LNF", "LFN"]
 SEARCH_SURVEYS = ["FIRST", "NVSS", "LoTSS", "FL", "FN", "LN", "FLN"] # | One per survey combination: each stands in for its channel-order permutations
 
-# > COARSE: whole decades only
-COARSE_LEARNING_RATE_RANGE = [1e-5, 1e-4, 1e-3, 1e-2]
-COARSE_REGULARISATION_RANGE = [0.0, 1e-4, 1e-3, 1e-2] # | L2 coefficient on the Dense(500) layer
-COARSE_WEIGHT_DECAY_RANGE = [1e-4, 1e-2]
+# > COARSE
+COARSE_LEARNING_RATE_RANGE = [1e-4, 3e-4, 1e-3]
+COARSE_REGULARISATION_RANGE = [0.0, 1e-3, 1e-2] # | L2 coefficient on the Dense(500) layer
+WEIGHT_DECAY = 1e-2 # | AdamW decoupled weight decay, fixed (not searched)
+COARSE_WEIGHT_DECAY_RANGE = [WEIGHT_DECAY]
 
 # > Optional manual overrides as (lr, reg, wd). Leave as None to take the value from the previous stage's results.
-FINE_CENTRES = {survey: None for survey in SEARCH_SURVEYS}
+FINE_CENTRES = {survey: None for survey in SEARCH_SURVEYS} # | Only the lr of a centre is refined
 BEST_PARAMETERS = {survey: None for survey in ALL_SURVEYS}
 
 STAGE_SETTINGS = { # | (surveys, max_folds, run_transfer, run_testing)
-    "COARSE": (SEARCH_SURVEYS, 2, False, False),
-    "FINE": (ALL_SURVEYS, 5, False, False),
-    "FINAL": (ALL_SURVEYS, 5, True, True),
+    "COARSE": (SEARCH_SURVEYS, STAGE_FOLDS["COARSE"], False, False),
+    "FINE": (SEARCH_SURVEYS, STAGE_FOLDS["FINE"], False, False), # | Channel-order permutations reuse their representative's result
+    "FINAL": (ALL_SURVEYS, STAGE_FOLDS["FINAL"], True, True),
 }
 # endregion
 
 # region SEARCH HELPERS
 def representative_survey(survey):
     '''
-    Returns the survey whose COARSE result is used as the FINE centre: the search survey with the same set of surveys, in any channel order (e.g. LF uses FL, NF uses FN, NL uses LN, every trio uses FLN).
+    Returns the searched input whose result an input uses: the search survey with the same set of surveys, in any channel order (e.g. LF uses FL, NF uses FN, NL uses LN, every trio uses FLN).
     '''
     for representative in SEARCH_SURVEYS:
         if len(survey) > 1 and len(representative) == len(survey) and set(representative) == set(survey):
@@ -71,14 +75,35 @@ def representative_survey(survey):
 
 def fine_grid(lr, reg, wd):
     '''
-    Returns the (lr, reg, wd) configs within half a decade of a COARSE best: 3 learning rates x 3 regularisations x 3 weight decays.
-    A regularisation of 0 is searched as 0 and two small values, since there is nothing below it.
+    Returns the (lr, reg, wd) configs of the FINE stage: the COARSE best learning rate and half a decade either side, with the
+    COARSE best regularisation and the fixed weight decay kept.
     '''
     half_decade = np.sqrt(10)
     lrs = [lr / half_decade, lr, lr * half_decade]
-    regs = [0.0, 3e-5, 1e-4] if reg == 0 else [reg / half_decade, reg, reg * half_decade]
-    wds = [wd / half_decade, wd, wd * half_decade]
-    return [(l, r, w) for l in lrs for r in regs for w in wds]
+    return [(l, reg, wd) for l in lrs]
+# endregion
+
+# region DATA CHECKS
+def check_no_rejected_sources(data_directory):
+    '''
+    Stops the run if a saved split still holds a source marked "no" in the morphology review. Saved splits are reused
+    without being rebuilt, so a split made before the review (or before remove_noisy_images) would otherwise be used silently.
+    '''
+    import json
+    with open(REVIEW_FILE, "r", encoding="utf-8") as f:
+        decisions = json.load(f)["decisions"]
+    rejected = {int(source) for source, decision in decisions.items() if decision == "no"}
+    for kind in ["train_val", "test"]:
+        names_file = os.path.join(data_directory, f"names_{kind}.npy")
+        if not os.path.exists(names_file):
+            continue
+        names = {int(name) for name in np.load(names_file, allow_pickle=True)}
+        stale = sorted(names & rejected)
+        if len(stale) > 0:
+            print(f"ERROR: {names_file} holds {len(stale)} sources rejected in the morphology review (e.g. {stale[:5]}).")
+            print("This split was made before the rejected sources were removed. Delete or move it and rerun to rebuild it.")
+            sys.exit(1)
+    print(f"Checked {data_directory}: no rejected sources.")
 # endregion
 
 # region STAGES
@@ -86,7 +111,7 @@ def best_parameters(stage):
     '''
     Returns {survey: (lr, reg, wd)} with the lowest mean validation loss in the given stage, and saves that stage's full ranking.
     '''
-    summary = summarise_stage(stage, EXPERIMENT_NUMBER)
+    summary = summarise_stage(stage, EXPERIMENT_NUMBER, n_folds=STAGE_SETTINGS[stage][1]) # | Only configs with every fold finished are ranked
     save_summary(summary, stage, EXPERIMENT_NUMBER)
     best = summary[summary["rank"] == 1]
     return {row["survey"]: (row["lr"], row["reg"], row["wd"]) for _, row in best.iterrows()}
@@ -115,13 +140,17 @@ def build_configs(stage):
 
     if stage == "FINAL":
         best = best_parameters("FINE")
-        best.update({survey: value for survey, value in BEST_PARAMETERS.items() if value is not None})
         configs = {}
         for survey in surveys:
-            if survey not in best:
-                raise ValueError(f"No FINE result for {survey}.")
-            print(f"FINAL parameters for {survey}: lr={best[survey][0]:.3g}, reg={best[survey][1]:.3g}, wd={best[survey][2]:.3g}")
-            configs[survey] = [best[survey]]
+            if BEST_PARAMETERS.get(survey) is not None:
+                parameters = BEST_PARAMETERS[survey]
+            else:
+                representative = representative_survey(survey)
+                if representative not in best:
+                    raise ValueError(f"No FINE result for {representative}, which {survey} uses.")
+                parameters = best[representative]
+            print(f"FINAL parameters for {survey} (from {representative_survey(survey)}): lr={parameters[0]:.3g}, reg={parameters[1]:.3g}, wd={parameters[2]:.3g}")
+            configs[survey] = [parameters]
         return configs
 
     raise ValueError(f"Unknown stage: {stage}")
@@ -207,6 +236,7 @@ def main():
         if sourceDataExist == False:
             splitData(SOURCEDATADIRECTORY) # | Split data into training and testing sets, and do not repeat for every experiment.
         else: print(f"Source data already exists in {SOURCEDATADIRECTORY}, proceeding with training.")
+        check_no_rejected_sources(SOURCEDATADIRECTORY)
 
     EXPERIMENTDIRECTORY = os.path.join(RESULTSDIRECTORY, f"Experiment_{EXPERIMENT_NUMBER}")
 
@@ -222,6 +252,7 @@ def main():
     if not os.path.exists(required_file):
         print(f"ERROR: Augmentation failed! {required_file} not found.")
         sys.exit(1)
+    if TRAINING: check_no_rejected_sources(os.path.join(EXPERIMENTDIRECTORY, "Data"))
 
     # === Run Stages ===
     for stage in STAGES:
